@@ -406,17 +406,28 @@ def test_local_observe_uses_capture_settings(monkeypatch):
 def test_fallback_starts_capture_and_simulates(monkeypatch, tmp_path):
     from freefall.mcp import Bridge
     from freefall.capture.capturer import Capturer
-    from freefall.types import DisplayGeometry, Frame
+    from freefall.types import DisplayGeometry
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("freefall.mcp.socket_path", lambda _: "unused")
     monkeypatch.setattr("freefall.mcp.load_config", lambda: Config(provider="fake", decider="fake"))
     display = DisplayGeometry(1, 0, 0, 128, 96, 1)
     monkeypatch.setattr("freefall.capture.displays.pick_display", lambda _: display)
-    monkeypatch.setattr("freefall.capture.backends.make_backend", lambda *_: None)
+
+    class Backend:
+        name = "synthetic"
+
+        def grab(self, display, max_edge):
+            return Image.new("RGB", (128, 96), "white")
+
+    async def missing_brain(*args, **kwargs):
+        raise FileNotFoundError
+
+    monkeypatch.setattr("freefall.capture.backends.make_backend", lambda *_: Backend())
+    monkeypatch.setattr("freefall.mcp.asyncio.open_unix_connection", missing_brain, raising=False)
 
     def fake_start(self):
-        self.ring.push(Frame(frame()[13:], 128, 96, 0, display=display))
+        self.capture_once()
         return self
 
     monkeypatch.setattr(Capturer, "start", fake_start)

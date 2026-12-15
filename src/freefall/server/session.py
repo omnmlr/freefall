@@ -1051,9 +1051,14 @@ class Session:
             raise ValueError("no screen frame")
         match op:
             case "observe":
-                if not await self.ring.wait_first():
-                    raise ValueError("no screen frame")
-                f = self.ring.newest()
+                if self.local:
+                    f = await self.capture.fresh_frame()
+                    if f is None:
+                        raise ValueError("no fresh screen frame")
+                else:
+                    if not await self.ring.wait_first():
+                        raise ValueError("no screen frame")
+                    f = self.ring.newest()
                 return dict(
                     jpeg=f.b64(),
                     seq=f.seq,

@@ -306,6 +306,7 @@ Tools:
 | `freefall_set_mode` | Switch between `dry-run`, `background`, `drive` and `guide` while idle |
 
 Run `freefall serve` with the app connected and the MCP server drives the app through the same brain. With no app connected, it captures the screen itself and runs in dry-run only.
+With standalone capture, `freefall_observe` reports an error if it cannot get a recent screen observation, rather than returning an old screenshot after capture stops. A quiet screen still returns its latest image as long as fresh grabs keep matching it.
 
 ## Use any model
 

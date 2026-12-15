@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from dataclasses import replace
 from typing import Callable
 
 from PIL import Image
@@ -44,12 +45,45 @@ class Capturer:
         self._thread: threading.Thread | None = None
         self.stats = {"grabs": 0, "kept": 0, "errors": 0, "grab_ms": 0.0, "encode_ms": 0.0}
         self.last_error: str | None = None
+        self._saved_sample: tuple[Frame, Image.Image | None] | None = None
+        self._observation: tuple[Frame, float] | None = None
 
     def capture_once(self) -> Frame | None:
+        if self._stop.is_set():
+            return None
+        try:
+            return self._capture_once()
+        except Exception:
+            self._observation = None
+            raise
+
+    async def fresh_frame(self, timeout: float = 5.0) -> Frame | None:
+        """A recent local observation, even when the screen has not changed."""
+        if self._stop.is_set():
+            return None
+        max_age = max(2.0, 3.0 / max(self.fps, 0.1))
+
+        def recent(frame: Frame) -> bool:
+            sample = self._observation
+            return (
+                sample is not None
+                and sample[0] is frame
+                and frame.display == self.display
+                and self.clock.now() - sample[1] <= max_age
+            )
+
+        frame = await self.ring.wait_for(recent, timeout)
+        return frame if not self._stop.is_set() else None
+
+    def _capture_once(self) -> Frame | None:
         t = self.clock.now()
         t0 = time.monotonic()
-        img: Image.Image = self.backend.grab(self.display, self.max_edge)
+        display = replace(self.display)
+        img: Image.Image = self.backend.grab(display, self.max_edge)
         t1 = time.monotonic()
+        observed = self.clock.now()
+        if self._stop.is_set():
+            return None
         self.stats["grabs"] += 1
         self.stats["grab_ms"] = round((t1 - t0) * 1000, 1)
         keep, changed, score = self.gate.check(img, t)
@@ -59,8 +93,24 @@ class Capturer:
             newest = self.ring.newest()
             if newest is not None:
                 newest.meta["verified_t"] = t
+            sample = self._saved_sample
+            # The gate can remember an image whose encoding failed. A match
+            # refreshes only the actual stored JPEG's scope and pixel size.
+            if (
+                newest is not None
+                and sample is not None
+                and sample[0] is newest
+                and sample[1] is self.gate.last_thumb
+                and newest.display == display
+                and (newest.width, newest.height) == img.size
+            ):
+                self._observation = (newest, observed)
+            else:
+                self._observation = None
             return None
         jpeg = encode_jpeg(img, self.jpeg_quality)
+        if self._stop.is_set():
+            return None
         self.stats["encode_ms"] = round((time.monotonic() - t1) * 1000, 1)
         self.stats["kept"] += 1
         frame = Frame(
@@ -68,12 +118,14 @@ class Capturer:
             width=img.width,
             height=img.height,
             t=t,
-            display=self.display,
+            display=display,
             changed=changed,
             diff=round(score, 2),
             meta={"grab_ms": self.stats["grab_ms"], "encode_ms": self.stats["encode_ms"], "backend": self.backend.name},
         )
         self.ring.push(frame)
+        self._saved_sample = (frame, self.gate.last_thumb)
+        self._observation = (frame, observed)
         if self.on_frame:
             self.on_frame(frame)
         return frame
@@ -98,6 +150,7 @@ class Capturer:
 
     def stop(self) -> None:
         self._stop.set()
+        self._observation = None
         if self._thread:
             self._thread.join(timeout=2.0)
             self._thread = None
