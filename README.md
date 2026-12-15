@@ -211,6 +211,8 @@ cd app && ./scripts/test.sh                # use this rather than plain `swift t
 
 ## Use it from other agents (MCP)
 
+Freefall provides an MCP server for other agents to connect to. The Freefall app does not connect to external MCP servers.
+
 `freefall mcp` serves MCP over stdio. For HTTP, set `FREEFALL_MCP_TOKEN` to a random secret generated with `openssl rand -hex 32`, start `freefall mcp --http 127.0.0.1:8766`, and send `Authorization: Bearer <token>` on every request to `http://127.0.0.1:8766/mcp`. Put your provider keys in the environment the server starts in. If a client cannot find `freefall`, use the full path from `command -v freefall`.
 
 Claude Code:
@@ -239,16 +241,18 @@ Tools:
 |---|---|
 | `freefall_observe` | Latest screen frame plus label, mode and tasks |
 | `freefall_run_task` | Start a task (`text`, `mode`, optional `provider` and `decider`); returns a task id |
-| `freefall_task_status`, `freefall_tasks` | Follow one task or list them |
+| `freefall_task_status`, `freefall_tasks` | Follow one task or list them without starting capture |
 | `freefall_act` | Send command lines, validated and passed through the safety gate |
-| `freefall_decide` | Ask the decision model typed questions about the current frame |
+| `freefall_decide` | Ask the configured decision model typed questions about the current frame without acting |
 | `freefall_point` | Hand one mouse step (`Click the "Apply" button`) to the optional pointer lane |
-| `freefall_stop` | Stop the planner and cancel pending commands |
+| `freefall_stop` | Stop the current planner task and cancel Live tool calls without ending Live |
 | `freefall_set_mode` | Switch between `dry-run`, `background` and `drive` while idle |
 
-Run `freefall serve` with the app connected and the MCP server drives the app through the same brain. With no app connected, it captures the screen itself and runs in dry-run only.
+Run `freefall serve` with the app connected and the MCP server drives the app through the same brain. With no app connected, it runs in dry-run only and can start its own capture for requests such as `freefall_observe`. Turn off **Live** in the app to end the continuous voice and screen session; the app's **Stop** control or Esc twice stops both the task and Live.
 
 ## Use any model
+
+In the macOS app, **Local** uses Ollama for the planner without an API key. Start Ollama separately and choose a vision-capable model. The table lists providers for the CLI or brain. Selecting **Local** does not change speech transcription or the separate [Live provider](#live-mode-preview).
 
 | Provider string | Uses |
 |---|---|
@@ -322,7 +326,7 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
 **Where do my keys go?** The app keeps them in your login Keychain and passes them to the brain it starts, as environment variables of that one process. The command line reads them from your environment. They are never written to files or logs.
 
-**What leaves my Mac?** Screen frames, and your voice while you hold ⌃Space, go to the model provider you picked and nowhere else. There is no telemetry. Pick a local model if nothing should leave the machine.
+**What leaves my Mac?** Screen frames can go to the planner and decision model. Push-to-talk audio goes to the transcription provider; Live sends audio and frames to its own provider. Optional grounding and pointer providers can also receive frames. Selecting a local planner does not make the other providers local. There is no telemetry.
 
 **Will it take over my mouse?** Only in Drive mode, which you have to allow in Settings. Dry-run posts nothing, and Background acts inside the target app while your pointer stays put. Esc twice stops everything in every mode.
 
