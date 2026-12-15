@@ -669,6 +669,179 @@ def test_live_client_barge_in_cancel():
     assert any("clientContent" in m and m["clientContent"].get("turnComplete") is False for m in sent)
 
 
+@pytest.mark.parametrize("stage", ["setup", "audio"])
+def test_live_barge_in_before_receiving_does_not_submit_the_turn(stage):
+    async def run():
+        blocked = asyncio.Event()
+        resume = asyncio.Event()
+        interrupted = []
+        ws = AsyncMock()
+
+        async def receive():
+            if ws.recv.await_count == 1:
+                if stage == "setup":
+                    blocked.set()
+                    await resume.wait()
+                return '{"setupComplete":{}}'
+            return '{"serverContent":{"outputTranscription":{"text":"late"},"turnComplete":true}}'
+
+        async def audio():
+            blocked.set()
+            await resume.wait()
+            yield b"\x01\x02"
+
+        ws.recv.side_effect = receive
+        provider = GeminiLiveProvider(api_key="k", on_interrupt=lambda: interrupted.append(True))
+        with patch("freefall.providers.gemini_live.connect") as connect:
+            connect.return_value.__aenter__.return_value = ws
+            stream = provider.stream([], audio=audio())
+            first = asyncio.create_task(anext(stream, None))
+            await blocked.wait()
+            await provider.cancel()
+            resume.set()
+            assert await first is None
+            assert interrupted == [True]
+            assert ws.send.await_count == 1 and "setup" in json.loads(ws.send.await_args.args[0])
+            connect.return_value.__aexit__.assert_awaited_once()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+@pytest.mark.parametrize("rotation", ["goAway", "drop"])
+def test_live_barge_in_interrupts_replacement_setup(rotation):
+    async def run():
+        blocked = asyncio.Event()
+        first, replacement = AsyncMock(), AsyncMock()
+        first.__aenter__.return_value.recv.side_effect = [
+            '{"setupComplete":{}}',
+            '{"sessionResumptionUpdate":{"newHandle":"ticket","resumable":true}}',
+            '{"goAway":{"timeLeft":"5s"}}' if rotation == "goAway" else ConnectionClosedOK(Close(1000, ""), None),
+        ]
+
+        async def wait_for_setup():
+            blocked.set()
+            await asyncio.Event().wait()  # no acknowledgement, even after cancel()
+
+        ws = replacement.__aenter__.return_value
+        ws.recv.side_effect = wait_for_setup
+        provider = GeminiLiveProvider(api_key="k")
+        with patch("freefall.providers.gemini_live.connect", side_effect=[first, replacement]):
+            before = asyncio.all_tasks()
+            stream = provider.stream([Message("user", "talk")])
+            consumer = asyncio.create_task(anext(stream, None))
+            await blocked.wait()
+            await provider.cancel()
+            assert await consumer is None
+            assert not asyncio.all_tasks() - before
+            first.__aexit__.assert_awaited_once()
+            replacement.__aexit__.assert_awaited_once()
+            assert ws.send.await_count == 1 and "setup" in json.loads(ws.send.await_args.args[0])
+
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+@pytest.mark.parametrize("during_rotation", [False, True])
+def test_live_barge_in_does_not_interrupt_socket_close(during_rotation):
+    async def run():
+        waiting = asyncio.Event()
+        closing = asyncio.Event()
+        release = asyncio.Event()
+        closed = asyncio.Event()
+        cm = AsyncMock()
+
+        async def setup():
+            waiting.set()
+            await asyncio.Event().wait()
+
+        async def close(*args):
+            closing.set()
+            await release.wait()
+            closed.set()
+
+        if during_rotation:
+            cm.__aenter__.return_value.recv.side_effect = [
+                '{"setupComplete":{}}',
+                '{"sessionResumptionUpdate":{"newHandle":"ticket","resumable":true}}',
+                '{"goAway":{"timeLeft":"5s"}}',
+            ]
+        else:
+            cm.__aenter__.return_value.recv.side_effect = setup
+        cm.__aexit__.side_effect = close
+        provider = GeminiLiveProvider(api_key="k")
+        with patch("freefall.providers.gemini_live.connect", return_value=cm) as connect:
+            before = asyncio.all_tasks()
+            consumer = asyncio.create_task(anext(provider.stream([]), None))
+            if during_rotation:
+                await closing.wait()
+                await provider.cancel()
+                release.set()
+                assert await consumer is None
+            else:
+                await waiting.wait()
+                await provider.cancel()
+                try:
+                    await closing.wait()
+                    consumer.cancel()
+                finally:
+                    release.set()  # also unblock teardown if the assertion times out
+                with pytest.raises(asyncio.CancelledError):
+                    await consumer
+            assert closed.is_set()
+            cm.__aexit__.assert_awaited_once()
+            connect.assert_called_once()
+            assert not asyncio.all_tasks() - before
+
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+def test_live_barge_in_discards_the_rest_of_the_current_message():
+    async def run():
+        ws = AsyncMock()
+        ws.recv.side_effect = [
+            '{"setupComplete":{}}',
+            '{"serverContent":{"modelTurn":{"parts":[{"text":"first"},{"text":"second"}]},'
+            '"outputTranscription":{"text":"late"},"turnComplete":true}}',
+        ]
+        provider = GeminiLiveProvider(api_key="k")
+        with patch("freefall.providers.gemini_live.connect") as connect:
+            connect.return_value.__aenter__.return_value = ws
+            stream = provider.stream([Message("user", "talk")])
+            assert await anext(stream) == "first"
+            await provider.cancel()
+            assert [delta async for delta in stream] == []
+            assert provider.timing.done_at is None
+
+    asyncio.run(run())
+
+
+def test_live_cancelling_consumer_reaps_pending_receive_and_event_waiters():
+    async def run():
+        receiving = asyncio.Event()
+        ws = AsyncMock()
+
+        async def receive():
+            if ws.recv.await_count == 1:
+                return '{"setupComplete":{}}'
+            receiving.set()
+            await asyncio.Event().wait()
+
+        ws.recv.side_effect = receive
+        provider = GeminiLiveProvider(api_key="k")
+        with patch("freefall.providers.gemini_live.connect") as connect:
+            connect.return_value.__aenter__.return_value = ws
+            before = asyncio.all_tasks()
+            stream = provider.stream([Message("user", "talk")])
+            consumer = asyncio.create_task(anext(stream))
+            await receiving.wait()
+            consumer.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await consumer
+            assert not asyncio.all_tasks() - before
+            connect.return_value.__aexit__.assert_awaited_once()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
 def test_live_session_resumption_on_goaway_and_socket_drop():
     clock = FakeClock(1000.0)
     ws1 = AsyncMock()
