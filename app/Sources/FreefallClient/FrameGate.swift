@@ -10,14 +10,32 @@
 public struct FrameGate {
     public static let cols = 256, rows = 160
     public var threshold: Int
-    public private(set) var last: [UInt32]?
+    public private(set) var last: [UInt8]?
+    private var lastColor: [UInt32]?
 
     public init(threshold: Int = 6) { self.threshold = threshold }
 
-    /// Sample 32-bit BGRA pixels as packed (luma, red, green, blue) values.
-    /// Alpha does not describe visible changes to the captured screen.
-    public static func grid(bytes: UnsafeRawPointer, width: Int, height: Int, bytesPerRow: Int) -> [UInt32] {
-        var out = [UInt32](repeating: 0, count: cols * rows)
+    /// Sample a luma grid from 32-bit BGRA pixels.
+    public static func grid(bytes: UnsafeRawPointer, width: Int, height: Int, bytesPerRow: Int) -> [UInt8] {
+        sample(bytes, width, height, bytesPerRow, zero: UInt8(0)) { blue, green, red in
+            UInt8(luma(blue, green, red))
+        }
+    }
+
+    /// Capture uses a separate color baseline; alpha is deliberately ignored.
+    static func colorGrid(bytes: UnsafeRawPointer, width: Int, height: Int, bytesPerRow: Int) -> [UInt32] {
+        sample(bytes, width, height, bytesPerRow, zero: UInt32(0)) { blue, green, red in
+            (luma(blue, green, red) << 24) | (red << 16) | (green << 8) | blue
+        }
+    }
+
+    private static func luma(_ blue: UInt32, _ green: UInt32, _ red: UInt32) -> UInt32 {
+        (blue * 29 + green * 150 + red * 77) >> 8
+    }
+
+    private static func sample<T>(_ bytes: UnsafeRawPointer, _ width: Int, _ height: Int, _ bytesPerRow: Int,
+                                 zero: T, pack: (UInt32, UInt32, UInt32) -> T) -> [T] {
+        var out = [T](repeating: zero, count: cols * rows)
         let p = bytes.assumingMemoryBound(to: UInt8.self)
         // Sample at cell centers so a cell's point is not always its first pixel.
         let xs = (0..<cols).map { min(width - 1, ($0 * width + width / 2) / cols) * 4 }
@@ -25,9 +43,7 @@ public struct FrameGate {
             let row = p + min(height - 1, (r * height + height / 2) / rows) * bytesPerRow
             for c in 0..<cols {
                 let o = xs[c]
-                let blue = UInt32(row[o]), green = UInt32(row[o + 1]), red = UInt32(row[o + 2])
-                let luma = (blue * 29 + green * 150 + red * 77) >> 8
-                out[r * cols + c] = (luma << 24) | (red << 16) | (green << 8) | blue
+                out[r * cols + c] = pack(UInt32(row[o]), UInt32(row[o + 1]), UInt32(row[o + 2]))
             }
         }
         return out
@@ -35,20 +51,34 @@ public struct FrameGate {
 
     /// Feed a grid; returns nil when unchanged, else the changed rect
     /// `[x, y, w, h]` in a `width` x `height` frame.
-    public mutating func feed(_ grid: [UInt32], width: Int, height: Int) -> [Int]? {
-        guard let prev = last, prev.count == grid.count else {
-            last = grid
-            return [0, 0, width, height]
+    public mutating func feed(_ grid: [UInt8], width: Int, height: Int) -> [Int]? {
+        let limit = threshold
+        let rect = Self.changedRegion(last, grid, width: width, height: height) {
+            abs(Int($1) - Int($0)) > limit
         }
+        if rect != nil { last = grid }
+        return rect
+    }
+
+    mutating func feedColor(_ grid: [UInt32], width: Int, height: Int) -> [Int]? {
+        let limit = threshold
+        let rect = Self.changedRegion(lastColor, grid, width: width, height: height) {
+            Self.differs($0, $1, threshold: limit)
+        }
+        // Keep the old baseline through heartbeats so small shifts accumulate.
+        if rect != nil { lastColor = grid }
+        return rect
+    }
+
+    private static func changedRegion<T>(_ previous: [T]?, _ grid: [T], width: Int, height: Int,
+                                         differs: (T, T) -> Bool) -> [Int]? {
+        guard let prev = previous, prev.count == grid.count else { return [0, 0, width, height] }
         var minC = Int.max, minR = Int.max, maxC = -1, maxR = -1
-        for i in grid.indices where Self.differs(prev[i], grid[i], threshold: threshold) {
+        for i in grid.indices where differs(prev[i], grid[i]) {
             let r = i / Self.cols, c = i % Self.cols
             minC = min(minC, c); maxC = max(maxC, c); minR = min(minR, r); maxR = max(maxR, r)
         }
         guard maxC >= 0 else { return nil }
-        // Keep the baseline until a change is reported so successive small
-        // updates can accumulate instead of disappearing into heartbeats.
-        last = grid
         let cw = Double(width) / Double(Self.cols), rh = Double(height) / Double(Self.rows)
         let x = Int(Double(minC) * cw), y = Int(Double(minR) * rh)
         return [x, y, Int(Double(maxC + 1) * cw) - x, Int(Double(maxR + 1) * rh) - y]
@@ -65,5 +95,8 @@ public struct FrameGate {
         return (max(blue, green, red) - min(blue, green, red)) / 2 > threshold
     }
 
-    public mutating func reset() { last = nil }
+    public mutating func reset() {
+        last = nil
+        lastColor = nil
+    }
 }

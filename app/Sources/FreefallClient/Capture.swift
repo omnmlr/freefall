@@ -57,7 +57,7 @@ public struct CaptureOptions: Sendable {
 }
 
 /// Continuous ScreenCaptureKit capture of one display, change-gated by
-/// SCFrameStatus plus a cheap color diff, downscaled, JPEG, session-clock
+/// SCFrameStatus plus a cheap pixel diff, downscaled, JPEG, session-clock
 /// timestamped, with strictly increasing sequence numbers.
 public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     public let options: CaptureOptions
@@ -355,12 +355,24 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         framesSeen += 1
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
         CVPixelBufferLockBaseAddress(pb, .readOnly)
-        let grid = CVPixelBufferGetBaseAddress(pb).map {
-            FrameGate.grid(bytes: $0, width: w, height: h, bytesPerRow: CVPixelBufferGetBytesPerRow(pb))
+        let address = CVPixelBufferGetBaseAddress(pb)
+        let stride = CVPixelBufferGetBytesPerRow(pb)
+        // Private mode masks pixels during emit. Keep its existing luma gate
+        // rather than adding color sensitivity to any pixels before that mask.
+        let luma: [UInt8]?
+        let color: [UInt32]?
+        if options.mode == .screen {
+            luma = nil
+            color = address.map { FrameGate.colorGrid(bytes: $0, width: w, height: h, bytesPerRow: stride) }
+        } else {
+            luma = address.map { FrameGate.grid(bytes: $0, width: w, height: h, bytesPerRow: stride) }
+            color = nil
         }
         CVPixelBufferUnlockBaseAddress(pb, .readOnly)
-        guard let grid else { return }
-        let changed = gate.feed(grid, width: w, height: h)
+        let changed: [Int]?
+        if let luma { changed = gate.feed(luma, width: w, height: h) }
+        else if let color { changed = gate.feedColor(color, width: w, height: h) }
+        else { return }
         if changed != nil || clock.now() - lastSent >= options.heartbeat {
             // An empty rect marks a heartbeat: same picture, nothing to re-check.
             emit(pb, width: w, height: h, changed: changed ?? [], area: area)

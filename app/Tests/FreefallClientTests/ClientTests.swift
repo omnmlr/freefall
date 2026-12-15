@@ -512,7 +512,7 @@ import Testing
         var gate = FrameGate()
         let w = 64, h = 40
         var pixels = [UInt8](repeating: 128, count: w * h * 4)
-        func grid() -> [UInt32] { pixels.withUnsafeBytes { FrameGate.grid(bytes: $0.baseAddress!, width: w, height: h, bytesPerRow: w * 4) } }
+        func grid() -> [UInt8] { pixels.withUnsafeBytes { FrameGate.grid(bytes: $0.baseAddress!, width: w, height: h, bytesPerRow: w * 4) } }
         #expect(gate.feed(grid(), width: 1280, height: 800) == [0, 0, 1280, 800])  // first frame: all
         #expect(gate.feed(grid(), width: 1280, height: 800) == nil)  // unchanged
         // paint the bottom-right quarter white
@@ -528,7 +528,7 @@ import Testing
         let w = 872, h = 576
         var gate = FrameGate()
         var pixels = [UInt8](repeating: 240, count: w * h * 4)
-        func grid() -> [UInt32] { pixels.withUnsafeBytes { FrameGate.grid(bytes: $0.baseAddress!, width: w, height: h, bytesPerRow: w * 4) } }
+        func grid() -> [UInt8] { pixels.withUnsafeBytes { FrameGate.grid(bytes: $0.baseAddress!, width: w, height: h, bytesPerRow: w * 4) } }
         _ = gate.feed(grid(), width: w, height: h)
         #expect(gate.feed(grid(), width: w, height: h) == nil)
         for stroke in 0..<3 {
