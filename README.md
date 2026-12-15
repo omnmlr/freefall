@@ -368,6 +368,8 @@ point X Y ["label"] | point #N ["label"]                     (Guide mode: show, 
 circle X Y R        arrow X1 Y1 X2 Y2   highlight X Y W H    clear   (ink on the overlay)
 ```
 
+In an app or MCP session, the planner uses `done "summary"` to finish the running request. `task done ID` is for other items on the task list.
+
 **Instant commands.** These requests skip the model: the brain matches them first and sends the lines above through the same safety gate and mode.
 
 | Say or type | Runs |

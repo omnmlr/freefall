@@ -252,6 +252,17 @@ class SessionBrain(Brain):
             if assessment:
                 assessment.cancel()
             return
+        # A terminal task.updated can end the client's run immediately. Only
+        # Session.plan knows how the running request ended, after verification.
+        if cmd.verb == "task" and cmd.args["op"] == "done" and cmd.args["id"] == s.current:
+            if assessment is not None:
+                assessment.cancel()
+            timing.dispatched_t = self.clock.now()
+            timing.extra["verdict"] = "deny"
+            self.confirmed.append(f"{cmd.as_written} (skipped: this request is still running)")
+            self.feedback.append('Use done "summary" to finish the running request, not task done ID.')
+            self._finish_timing(timing)
+            return
         if self.refuses_draw(cmd, timing, assessment):
             return  # over a limit or not drawable on this client: no command id, the run goes on
         if not s.local:
