@@ -179,6 +179,79 @@ def test_vercel_chat_with_image_and_tool_call_round_trip(offline, server, monkey
     assert offline == []
 
 
+@pytest.mark.parametrize(
+    ("finish", "arguments"),
+    [
+        ("length", '{"reason":"rea'),
+        ("content_filter", '{"reason":"read"}'),
+        (None, '{"reason":"read"}'),
+        ("tool_calls", '{"reason":"rea'),
+        ("tool_calls", None),
+        ("tool_calls", ""),
+        ("tool_calls", "   "),
+    ],
+)
+def test_vercel_does_not_emit_incomplete_calls(offline, server, monkeypatch, finish, arguments):
+    # A broken arguments fragment must not turn into a bare 'done' command.
+    _, first, last, _ = tool_call_events(name="done", args=arguments or "")
+    if arguments is None:
+        for part in (first, last):
+            del part["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"]
+    last["choices"][0]["finish_reason"] = finish
+    status, mime, body = sse(first, last)
+    if finish is None:
+        body = body.removesuffix(b"data: [DONE]\n\n")  # clean HTTP EOF mid-turn
+    server.routes[("POST", "/v1/chat/completions")] = lambda _: (status, mime, body)
+    p = get_provider("vercel:test/model", vercel_cfg(monkeypatch, server))
+
+    async def run():
+        async for chunk in p.stream([Message("user", "read")]):
+            pytest.fail(f"incomplete call emitted: {chunk!r}")
+
+    with pytest.raises(ProviderError, match="vercel"):
+        asyncio.run(run())
+    assert p.timing.done_at is None and offline == []
+
+
+def test_vercel_accepts_an_explicit_empty_arguments_object(offline, server, monkeypatch):
+    _, first, last, _ = tool_call_events(name="done", args="{}")
+    server.routes[("POST", "/v1/chat/completions")] = lambda _: sse(first, last)
+    p = get_provider("vercel:test/model", vercel_cfg(monkeypatch, server))
+    assert collect(p) == "\ndone\n"
+    assert p.timing.done_at is not None and offline == []
+
+
+def test_vercel_rejects_a_truncated_final_text_chunk(offline, server, monkeypatch):
+    final = {"choices": [{"delta": {"content": "done"}, "finish_reason": "length"}]}
+    server.routes[("POST", "/v1/chat/completions")] = lambda _: sse(final)
+    p = get_provider("vercel:test/model", vercel_cfg(monkeypatch, server))
+    with pytest.raises(ProviderError, match="length"):
+        collect(p)
+    assert p.timing.done_at is None and offline == []
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_vercel_validates_all_calls_before_emitting_any(offline, server, monkeypatch, complete):
+    # The terminal reason may arrive in a separate event before usage.
+    calls = [
+        {"index": 0, "function": {"name": "say", "arguments": '{"text":"ready"}'}},
+        {"index": 1, "function": {"name": "done", "arguments": '{"reason":"read"}' if complete else '{"reason":'}},
+    ]
+    start = {"choices": [{"delta": {"tool_calls": calls}}]}
+    finish = {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}
+    usage = {"choices": [], "usage": {"prompt_tokens": 30, "completion_tokens": 8}}
+    server.routes[("POST", "/v1/chat/completions")] = lambda _: sse(start, finish, usage)
+    p = get_provider("vercel:test/model", vercel_cfg(monkeypatch, server))
+    if complete:
+        assert collect(p).split() == ["say", '"ready"', "done", '"read"']
+        assert p.timing.output_tokens == 8 and p.timing.done_at is not None
+    else:
+        with pytest.raises(ProviderError, match="vercel"):
+            collect(p)
+        assert p.timing.first_token_at is None and p.timing.done_at is None
+    assert offline == []
+
+
 def test_vercel_needs_a_named_model_and_a_key(monkeypatch):
     monkeypatch.delenv("AI_GATEWAY_API_KEY", raising=False)
     with pytest.raises(ValueError, match="needs a model"):
