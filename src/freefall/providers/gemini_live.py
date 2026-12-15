@@ -234,6 +234,7 @@ class GeminiLiveSession:
         self._ws_cm: Any = None
         self._ws: Any = None
         self._send_lock = asyncio.Lock()
+        self._frame_lock = asyncio.Lock()
         self._last_frame_at: float | None = None
         self._cancel_event = asyncio.Event()
         self._closed = False
@@ -249,27 +250,43 @@ class GeminiLiveSession:
     async def connect(self, timing: StreamTiming | None = None) -> None:
         """Open the WebSocket, send `setup`, and wait for `setupComplete`."""
         self._closed = False
+        async with self._send_lock:
+            await self._connect(timing)
+
+    async def _connect(self, timing: StreamTiming | None) -> None:
+        """Caller holds the send lock. Only setup may go out until its acknowledgement."""
         url = build_ws_url(self.base_url)
         ssl_ctx = ssl.create_default_context(cafile=certifi.where()) if url.startswith("wss://") else None
-        self._ws_cm = connect(
+        cm = connect(
             url,
             ssl=ssl_ctx,
             additional_headers={"x-goog-api-key": self._key},
         )
-        self._ws = await self._ws_cm.__aenter__()
-        if timing is not None:
-            timing.mark_headers()
-
-        setup_msg = build_setup_message(
-            self.model,
-            self.config,
-            system_instruction=self.system_instruction,
-            tools=self.tools,
-            max_tokens=self.max_tokens,
-            resumption_handle=self.state.valid_handle(self._clock()),
-        )
-        await self._send_json(setup_msg)
-        await self._await_setup_complete()
+        ws = await cm.__aenter__()
+        self._ws_cm = cm
+        try:
+            if self._closed:
+                raise ProviderError("Gemini Live session closed during setup")
+            if timing is not None:
+                timing.mark_headers()
+            setup_msg = build_setup_message(
+                self.model,
+                self.config,
+                system_instruction=self.system_instruction,
+                tools=self.tools,
+                max_tokens=self.max_tokens,
+                resumption_handle=self.state.valid_handle(self._clock()),
+            )
+            await ws.send(json.dumps(setup_msg))
+            self.last_send_at = self._clock()
+            await self._await_setup_complete(ws)
+            if self._closed:
+                raise ProviderError("Gemini Live session closed during setup")
+            self._ws = ws
+        except BaseException:
+            # __aexit__ won't run if setup fails or the event pump is cancelled.
+            await self.close()
+            raise
 
     def _ws_closed_error(self, exc: ConnectionClosed) -> ProviderError:
         close = exc.rcvd or exc.sent
@@ -278,14 +295,17 @@ class GeminiLiveSession:
         detail = f"code={code}, reason={reason}" if reason else f"code={code}"
         return ProviderError(f"Gemini Live WebSocket closed ({detail})")
 
-    async def _await_setup_complete(self) -> None:
+    async def _await_setup_complete(self, ws: Any) -> None:
         deadline = self._clock() + self.config.recv_timeout_s
         while True:
-            remaining = max(0.1, deadline - self._clock())
             try:
-                raw = await asyncio.wait_for(self._ws.recv(), timeout=remaining)
+                raw = await asyncio.wait_for(ws.recv(), timeout=deadline - self._clock())
+            except TimeoutError:
+                raise ProviderError("Gemini Live setup timed out") from None
             except ConnectionClosed as exc:
                 raise self._ws_closed_error(exc) from exc
+            if self._clock() >= deadline:
+                raise ProviderError("Gemini Live setup timed out")
             msg = _decode_ws_message(raw)
             self._handle_control_fields(msg)
             if "error" in msg:
@@ -296,6 +316,9 @@ class GeminiLiveSession:
 
     async def close(self) -> None:
         self._closed = True
+        await self._drop_socket()
+
+    async def _drop_socket(self) -> None:
         cm = self._ws_cm
         self._ws_cm = None
         self._ws = None
@@ -313,22 +336,13 @@ class GeminiLiveSession:
             return False
         if not self.state.valid_handle(self._clock()):
             return False
-        await self.close()
-        self.state.reconnect_count += 1
-        self.state.go_away_received = False
-        await self.connect(timing=timing)
+        await self._rotate(timing)
         return True
 
     async def _send_json(self, payload: dict[str, Any]) -> None:
-        if self._ws is None and not self._closed:
-            # A socket rotation (goAway or drop) is in progress: wait for it.
-            for _ in range(50):
-                await asyncio.sleep(0.1)
-                if self._ws is not None or self._closed:
-                    break
-        if self._ws is None:
-            raise ProviderError("Gemini Live WebSocket is not connected")
         async with self._send_lock:
+            if self._ws is None:
+                raise ProviderError("Gemini Live WebSocket is not connected")
             await self._ws.send(json.dumps(payload))
         self.last_send_at = self._clock()
 
@@ -352,37 +366,34 @@ class GeminiLiveSession:
             try:
                 raw = await ws.recv()
             except ConnectionClosed as exc:
-                if not self._closed and self.state.valid_handle(self._clock()) and await self._rotate():
+                if not self._closed and self.state.valid_handle(self._clock()):
+                    await self._rotate()
                     continue
                 raise self._ws_closed_error(exc) from exc
             msg = _decode_ws_message(raw)
             self._handle_control_fields(msg)
             return msg
 
-    async def _rotate(self) -> bool:
-        """Open a new socket with the resumption handle (no reconnect budget)."""
-        cm = self._ws_cm
-        self._ws_cm = None
-        self._ws = None
-        if cm is not None:
+    async def _rotate(self, timing: StreamTiming | None = None) -> None:
+        """Keep the audio and screen pumps waiting through teardown and setup."""
+        async with self._send_lock:
+            await self._drop_socket()
+            if self._closed:
+                raise ProviderError("Gemini Live session closed during rotation")
+            self.state.reconnect_count += 1
+            self.state.go_away_received = False
             try:
-                await cm.__aexit__(None, None, None)
-            except Exception:
-                pass
-        self.state.reconnect_count += 1
-        self.state.go_away_received = False
-        try:
-            await self.connect()
-        except Exception:
-            return False
-        return True
+                await self._connect(timing)
+            except ProviderError:
+                raise
+            except Exception as exc:
+                raise ProviderError("Gemini Live reconnection failed") from exc
 
     async def send_audio(self, pcm_chunk: bytes, *, sample_rate: int | None = None) -> None:
         """Send one raw 16-bit little-endian mono PCM audio chunk."""
         if not pcm_chunk:
             return
         rate = sample_rate or self.config.audio_sample_rate
-        self.state.audio_bytes_sent += len(pcm_chunk)
         await self._send_json(
             {
                 "realtimeInput": {
@@ -393,6 +404,7 @@ class GeminiLiveSession:
                 }
             }
         )
+        self.state.audio_bytes_sent += len(pcm_chunk)
 
     async def send_audio_end(self) -> None:
         """Flush cached server audio at end of utterance or mic pause."""
@@ -404,30 +416,30 @@ class GeminiLiveSession:
         Returns True if the frame was sent, False if dropped due to rate cap.
         When `wait=True`, sleeps until the next 1 fps slot instead of dropping.
         """
-        min_interval = self.config.clamped_min_frame_interval()
-        now = self._clock()
-        if self._last_frame_at is not None:
-            elapsed = now - self._last_frame_at
-            if elapsed < min_interval:
-                if not wait:
-                    self.state.frames_dropped_rate_limit += 1
-                    return False
-                await asyncio.sleep(min_interval - elapsed)
-                now = self._clock()
+        # A rotation can hold a frame for several slots. Pace from actual sends,
+        # not when each caller arrived, without locking audio during a frame wait.
+        async with self._frame_lock:
+            if self._last_frame_at is not None:
+                delay = self.config.clamped_min_frame_interval() - (self._clock() - self._last_frame_at)
+                if delay > 0:
+                    if not wait:
+                        self.state.frames_dropped_rate_limit += 1
+                        return False
+                    await asyncio.sleep(delay)
 
-        self._last_frame_at = now
-        self.state.frames_sent += 1
-        await self._send_json(
-            {
-                "realtimeInput": {
-                    "video": {
-                        "mimeType": frame.mime,
-                        "data": frame.b64(),
+            await self._send_json(
+                {
+                    "realtimeInput": {
+                        "video": {
+                            "mimeType": frame.mime,
+                            "data": frame.b64(),
+                        }
                     }
                 }
-            }
-        )
-        return True
+            )
+            self._last_frame_at = self.last_send_at
+            self.state.frames_sent += 1
+            return True
 
     async def send_text(self, text: str) -> None:
         """Send realtime text input."""

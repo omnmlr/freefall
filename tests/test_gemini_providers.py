@@ -19,6 +19,7 @@ from websockets.frames import Close
 
 from freefall.commands import Command, parse_line
 from freefall.config import Config
+from freefall.live.gemini import GeminiLiveBackend
 from freefall.providers import _http
 from freefall.providers.base import Frame, Message, Provider, ProviderError, ToolSpec
 from freefall.providers.gemini_computer_use import (
@@ -720,6 +721,123 @@ def test_live_session_resumption_on_goaway_and_socket_drop():
     # Expired handles (> 2 hours) must not be reused.
     clock.advance(RESUMPTION_HANDLE_TTL_S + 1.0)
     assert provider.state.valid_handle(clock()) is None
+
+
+@pytest.mark.parametrize(
+    ("trigger", "outcome"),
+    [
+        ("goAway", "ready"),
+        ("drop", "ready"),
+        ("expires", "ready"),
+        ("goAway", "rejected"),
+        ("drop", "cancelled"),
+        ("goAway", "closed"),
+    ],
+)
+def test_live_rotation_waits_for_setup_before_sending(trigger, outcome):
+    async def run():
+        old, new = AsyncMock(), AsyncMock()
+        old.__aenter__.return_value.recv.side_effect = [
+            '{"setupComplete":{}}',
+            '{"sessionResumptionUpdate":{"newHandle":"resume","resumable":true}}',
+            ConnectionClosedOK(Close(1000, "rotate"), None) if trigger == "drop" else '{"goAway":{"timeLeft":"5s"}}',
+        ]
+        ws = new.__aenter__.return_value
+        waiting = asyncio.Event()
+        reply = asyncio.get_running_loop().create_future()
+        clock = FakeClock()
+
+        async def open_socket():
+            if trigger == "expires":
+                clock.advance(RESUMPTION_HANDLE_TTL_S + 1)
+            return ws
+
+        async def recv():
+            if not waiting.is_set():
+                waiting.set()
+                return await reply
+            return '{"serverContent":{"turnComplete":true}}'
+
+        new.__aenter__.side_effect = open_socket
+        ws.recv.side_effect = recv
+        backend = GeminiLiveBackend(api_key="k")
+        with patch("freefall.providers.gemini_live.connect", side_effect=[old, new]):
+            await backend.connect("test", ())
+            backend.session._clock = clock
+            events = backend.events()
+            event = asyncio.create_task(anext(events))
+            await waiting.wait()
+            # Live's audio and frame pumps continue while events() rotates the socket.
+            sends = asyncio.gather(
+                backend.send_audio(b"\x01\x02", 16000), backend.send_frame(FRAME_1280), return_exceptions=True
+            )
+            await asyncio.sleep(0)
+            assert ws.send.await_count == 1
+            state = backend.session.state
+            assert (state.audio_bytes_sent, state.frames_sent) == (0, 0)
+            expected = {} if trigger == "expires" else {"handle": "resume"}
+            assert json.loads(ws.send.await_args.args[0])["setup"]["sessionResumption"] == expected
+            if outcome == "ready":
+                # Two requests more than a second apart must not burst together at setupComplete.
+                clock.advance(1.5)
+                second = asyncio.create_task(backend.send_frame(FRAME_1440))
+                await asyncio.sleep(0)
+                clock.advance(1.5)
+            if outcome == "cancelled":
+                event.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await event
+            elif outcome == "rejected":
+                reply.set_result('{"error":{"status":"UNAVAILABLE"}}')
+                error = await event
+                assert error.kind == "error" and "UNAVAILABLE" in error.text
+                assert (await anext(events)).kind == "closed"
+            else:
+                if outcome == "closed":
+                    await backend.close()
+                reply.set_result('{"setupComplete":{}}')
+                assert (await event).kind == ("turn_complete" if outcome == "ready" else "error")
+            if outcome == "ready":
+                assert await sends == [None, True]
+                assert await second is False
+                assert state.frames_dropped_rate_limit == 1
+                assert (state.audio_bytes_sent, state.frames_sent) == (2, 1)
+                sent = [json.loads(c.args[0])["realtimeInput"] for c in ws.send.await_args_list[1:]]
+                assert len(sent) == 2 and "audio" in sent[0] and "video" in sent[1]
+            else:
+                assert all(isinstance(exc, ProviderError) for exc in await sends)
+                assert ws.send.await_count == 1
+                assert (state.audio_bytes_sent, state.frames_sent) == (0, 0)
+                new.__aexit__.assert_awaited_once()
+            await backend.close()
+            old.__aexit__.assert_awaited_once()
+            new.__aexit__.assert_awaited_once()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+@pytest.mark.parametrize("control_first", [True, False])
+def test_live_setup_deadline_survives_control_messages(control_first):
+    clock = FakeClock()
+    cm = AsyncMock()
+
+    async def incoming():
+        clock.advance(2)
+        if control_first and cm.__aenter__.return_value.recv.await_count == 1:
+            return '{"sessionResumptionUpdate":{"resumable":false}}'
+        return '{"setupComplete":{}}'
+
+    cm.__aenter__.return_value.recv.side_effect = incoming
+
+    async def run():
+        provider = GeminiLiveProvider(api_key="k", config=LiveSessionConfig(recv_timeout_s=1), clock=clock)
+        with patch("freefall.providers.gemini_live.connect", return_value=cm):
+            with pytest.raises(ProviderError, match="setup timed out"):
+                async with provider.open_session():
+                    pytest.fail("setup exceeded its deadline")
+        cm.__aexit__.assert_awaited_once()
+
+    asyncio.run(run())
 
 
 def test_computer_use_thinking_defaults_and_400_retry():
