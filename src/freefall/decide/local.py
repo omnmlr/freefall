@@ -100,6 +100,10 @@ class LocalDecider:
                     a.probability = 0.85 if imperative(text) else 0.3
                 elif q.name == "needs_replan":
                     a.probability = 0.1
+                elif q.name in ("step_done", "check"):
+                    # We do not inspect images. Both the planner and Live
+                    # treat 0.5 as a positive answer, not as "unknown".
+                    a.probability = None
                 else:
                     a.probability = 0.5
             elif q.kind == "choice":

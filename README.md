@@ -324,6 +324,8 @@ Run `freefall serve` with the app connected and the MCP server drives the app th
 
 Decision models (`--decider`): `openai:gpt-6-luna` (OpenAI Decisions API), `structured:<provider string>` (JSON answers from any provider above), `jev` (TypeSafe), `jev:openrouter:typesafe/jev-1.14` (Jev through OpenRouter's Decisions API, same OpenRouter key as the planner), `local` (offline heuristics, used when no key is set).
 
+The `local` decider does not read screenshots. When it is asked to verify a planner's `done` claim outside a dry run, the CLI reports `unverified` and the app marks the task as stopped. The action may have worked: check the result before retrying. Live's `check` tool returns `no answer` instead of guessing. Dry runs still show what the planner would do.
+
 Speech-to-text (`--stt`) for push to talk: `openai:gpt-4o-mini-transcribe` by default, `deepseek:asr` or `gemini:<model>`. `freefall serve` and the app use `deepseek:asr` by themselves when DeepSeek is the model and no OpenAI key is set.
 
 Keys are read from environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, ...) at call time and never written to disk. Use another variable name with `--key-env anthropic=MY_CLAUDE_KEY`. See `.env.example`.
