@@ -57,7 +57,7 @@ public struct CaptureOptions: Sendable {
 }
 
 /// Continuous ScreenCaptureKit capture of one display, change-gated by
-/// SCFrameStatus plus a cheap luma diff, downscaled, JPEG, session-clock
+/// SCFrameStatus plus a cheap color diff, downscaled, JPEG, session-clock
 /// timestamped, with strictly increasing sequence numbers.
 public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     public let options: CaptureOptions
