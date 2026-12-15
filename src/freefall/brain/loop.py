@@ -932,6 +932,16 @@ class Brain:
             )
         return False
 
+    def _stuck_message(self, result: RunResult) -> str:
+        # A client may end the turn at the skipped action, before its done
+        # line. Report a previous failed check without echoing the retry.
+        if result.verified_p is not None:
+            return "skipped a third attempt at the same actions; completion is unverified"
+        return (
+            f"the same actions ran {self._repeat_streak} turns in a row without finishing: "
+            + "; ".join(self._prev_actions)
+        )[:300]
+
     async def _replan_watch(self, request_t: float) -> None:
         """Mid-stream stale-plan detection: an unexpected screen change (not
         right after our own action) triggers a `needs_replan` question."""
@@ -1163,6 +1173,11 @@ class Brain:
                     result.error = "model said done but step_done returned no verdict"
                     break
                 if p is not None and p < self.cfg.done_threshold:
+                    # _verify_done already settled the screen. Count this turn
+                    # before retrying, just like a turn without a done line.
+                    if not self.cfg.dry_run and self._after_repeat(changes0):
+                        result.status, result.error = "stuck", self._stuck_message(result)
+                        break
                     if not self.cfg.dry_run and turn < self.cfg.max_turns:
                         self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
                         self.feedback.append(
@@ -1183,11 +1198,7 @@ class Brain:
             # Let the screen react before the next observation.
             await self._settle()
             if self._after_repeat(changes0):
-                result.status = "stuck"
-                result.error = (
-                    f"the same actions ran {self._repeat_streak} turns in a row without finishing: "
-                    + "; ".join(self._prev_actions)
-                )[:300]
+                result.status, result.error = "stuck", self._stuck_message(result)
                 break
         result.turns = turn
         # Clocks still waiting for a screen change are not worth waiting for.
