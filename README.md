@@ -141,6 +141,8 @@ freefall run --live --text "search for Jev in the browser" \
   --provider openrouter:anthropic/claude-haiku-5.5 --decider openai:gpt-6-luna
 ```
 
+If the planner uses all its turns without finishing (`max_turns`), `freefall run --live` exits with status 1. Check what happened before retrying. A dry run still exits 0 at the turn limit. A question for you (`asked`) exits 0 in either mode.
+
 Talk instead of typing:
 
 ```bash

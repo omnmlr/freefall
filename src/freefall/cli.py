@@ -825,7 +825,9 @@ async def _run_async(args, cfg: Config) -> int:
     print(f"log: {tele.path}")
     tele.close()
     tasks.close()
-    ok = {"done", "asked", "max_turns"} | ({"unverified"} if not live else set())  # dry-run cannot verify
+    ok = {"done", "asked"}
+    if not live:  # A dry run cannot make the screen change.
+        ok.update({"max_turns", "unverified"})
     return 0 if result.status in ok else 1
 
 
