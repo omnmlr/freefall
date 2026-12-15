@@ -1047,8 +1047,6 @@ class Session:
                 jpeg_quality=self.cfg.jpeg_quality,
                 gate=ChangeGate(self.cfg.change_threshold, self.cfg.heartbeat_s),
             ).start()
-        if self.local and op in ("act", "decide") and not await self.ring.wait_first():
-            raise ValueError("no screen frame")
         match op:
             case "observe":
                 if not await self.ring.wait_first():
@@ -1081,8 +1079,16 @@ class Session:
                 self.validate_mode(self.mode)
 
                 async def act():
+                    # Own the turn before waiting for local capture so Stop
+                    # can cancel even the first command in a session.
+                    if self.local and not await self.ring.wait_first():
+                        raise ValueError("no screen frame")
                     await self.fresh()
-                    return await self.brain().raw(args["lines"])
+                    try:
+                        return await self.brain().raw(args["lines"])
+                    finally:
+                        if not self.stopping:  # Stop owns the transition to Paused.
+                            await self.label("Listening")
 
                 self.job = asyncio.create_task(act())
                 try:
@@ -1091,9 +1097,9 @@ class Session:
                     if asyncio.current_task().cancelling():
                         raise
                     raise ValueError("interrupted") from None
-                finally:
-                    await self.label("Listening")
             case "decide":
+                if self.local and not await self.ring.wait_first():
+                    raise ValueError("no screen frame")
                 # The newest frames go to the decider's model: the menu bar
                 # shows Thinking meanwhile, not idle (#108). A running task
                 # keeps its own label.
