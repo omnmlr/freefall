@@ -34,14 +34,21 @@ def encode_jpeg(img: Image.Image, quality: int = 70) -> bytes:
 
 
 def thumbnail(img: Image.Image) -> Image.Image:
-    return img.convert("L").resize(THUMB, Image.Resampling.BILINEAR)
+    # Keep the old grayscale calculation exactly: converting after resizing or
+    # via YCbCr can change scores around the configured threshold.
+    gray = img.convert("L").resize(THUMB, Image.Resampling.BILINEAR)
+    chroma = img.resize(THUMB, Image.Resampling.BILINEAR, reducing_gap=3.0).convert("YCbCr")
+    return Image.merge("YCbCr", (gray, chroma.getchannel("Cb"), chroma.getchannel("Cr")))
 
 
 def diff_score(a: Image.Image | None, b: Image.Image) -> float:
-    """Mean absolute difference of two gray thumbnails, 0..255. None -> 255."""
+    """Largest channel mean absolute difference, 0..255. None -> 255.
+
+    Measure chroma separately so equal-luma status colors are not discarded.
+    """
     if a is None:
         return 255.0
-    return float(ImageStat.Stat(ImageChops.difference(a, b)).mean[0])
+    return max(ImageStat.Stat(ImageChops.difference(a, b)).mean)
 
 
 class ChangeGate:
