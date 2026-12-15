@@ -786,11 +786,20 @@ async def _run_async(args, cfg: Config) -> int:
         if not task_text:
             out("nothing to do: pass --text or --voice/--voice-file")
             return 2
+        # The SQLite store survives this process. Start a new request even
+        # when the previous invocation left a task active (or had the same title).
+        request = tasks.add(task_text, activate=True)
         out(f"task: {task_text}")
         result = await brain.run(task_text)
     except KeyboardInterrupt:
         killswitch.trigger("Ctrl+C")
         raise
+    else:
+        if result.status == "done":
+            # The planner may have activated or finished another list item.
+            entry = tasks.get(request.id)
+            if entry is not None and entry.status != "done":
+                tasks.done(request.id)
     finally:
         executor.release_all()
         capturer.stop()
