@@ -553,6 +553,46 @@ def test_approval_requests_are_cancelled():
     assert {"id": 9, "result": {"decision": "cancel"}} in t.sent
 
 
+@pytest.mark.parametrize(
+    ("result", "error"),
+    [
+        ({"status": "interrupted"}, "interrupted"),
+        ({"status": "failed", "error": {"message": "busy"}}, "failed: busy"),
+        ({"status": "inProgress"}, "status"),
+        ({}, "status"),
+    ],
+)
+def test_only_completed_codex_turns_release_buffered_text(result, error):
+    async def turn(t):
+        await t.from_codex.put(note("item/agentMessage/delta", itemId="a", delta='done "read"'))
+        await t.from_codex.put(note("turn/completed", turn={"id": "U", **result}))
+
+    async def consume(p):
+        with pytest.raises(ProviderError, match=error):
+            async for line in p.stream(MSGS):
+                pytest.fail(f"unfinished turn emitted {line!r}")
+        await asyncio.sleep(0)  # let the optional interrupt request reach the fake transport
+
+    _, t = run_memory(turn, consume)
+    interrupts = [m for m in t.sent if m.get("method") == "turn/interrupt"]
+    # A terminal event already ended the turn. Only the invalid status
+    # cases need to stop a server turn that may still be running.
+    assert len(interrupts) == (0 if result.get("status") in ("interrupted", "failed") else 1)
+
+
+def test_completed_codex_turn_still_releases_buffered_text():
+    async def turn(t):
+        await t.from_codex.put(note("item/agentMessage/delta", itemId="a", delta='done "read"'))
+        await t.from_codex.put(note("turn/completed", turn={"id": "U", "status": "completed"}))
+
+    async def consume(p):
+        return [line async for line in p.stream(MSGS)]
+
+    lines, t = run_memory(turn, consume)
+    assert lines == ['done "read"\n']
+    assert not any(m.get("method") == "turn/interrupt" for m in t.sent)
+
+
 def test_stopping_mid_turn_interrupts_codex():
     """Esc twice cancels the brain's task while Codex is still thinking."""
 

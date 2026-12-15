@@ -837,9 +837,16 @@ class ChatGPTProvider:
                     err = params.get("error") or {}
                     raise ProviderError(f"Codex error: {str(err.get('message') or 'unknown')[:200]}")
                 elif method == "turn/completed":
-                    finished = True
                     t = params.get("turn") or {}
-                    if t.get("status") == "failed":
+                    status = t.get("status") if isinstance(t, dict) else None
+                    # Codex also sends turn/completed on interruption. Only a
+                    # successful turn may release the buffered chat text below.
+                    if status not in ("completed", "interrupted", "failed"):
+                        raise ProviderError("Codex returned an invalid turn status")
+                    finished = True
+                    if status == "interrupted":
+                        raise ProviderError("Codex turn interrupted")
+                    if status == "failed":
                         err = t.get("error") or {}
                         raise ProviderError(f"Codex turn failed: {str(err.get('message') or 'unknown')[:200]}")
                     break
