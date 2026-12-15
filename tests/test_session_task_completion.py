@@ -67,3 +67,54 @@ def test_planner_can_still_finish_a_different_queued_task(monkeypatch):
             await session.close()
 
     asyncio.run(run())
+
+
+def test_running_request_keeps_its_notes_until_the_client_switches_tasks(monkeypatch):
+    planner = FakeProvider(
+        script=[
+            'task add "read the date"\ntask activate 2\nnote "clock"\n',
+            'done "checked the time"\n',
+            'done "checked the date"\n',
+        ]
+    )
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+
+    async def run():
+        session = Session(Config(provider="fake", decider="fake"))
+        try:
+            session.media(frame())
+            await session.start("read the time", user=True)
+            await asyncio.wait_for(session.job, 3)
+            first, other = await session.call("tasks")
+            assert other["state"] == "queued"  # no job was ever started for it
+            assert other["notes"] == []
+            assert first["notes"] == ["clock", "checked the time"]
+            context = planner.calls[1]["messages"][1].content
+            assert "#1 [active] read the time" in context
+            assert "#2 [queued] read the date" in context
+            assert "task activate ID cannot switch" in context
+
+            # An explicit client switch really starts the next job, preserving its origin.
+            await session.receive(json.dumps({"type": "task.activate", "data": {"task_id": 2}}))
+            await asyncio.wait_for(session.job, 3)
+            other = await session.call("task_status", id=2)
+            assert other["state"] == "done"
+            assert other["origin"] == "model"
+            assert other["notes"] == ["checked the date"]
+        finally:
+            await session.close()
+
+    asyncio.run(run())
+
+
+def test_an_idle_command_batch_can_manage_the_active_list_item():
+    async def run():
+        session = Session(Config(provider="fake", decider="fake"))
+        try:
+            session.media(frame())
+            await session.brain().raw(['task add "first"', 'task add "second"', "task activate 2"])
+            assert session.tasks.active().id == 2
+        finally:
+            await session.close()
+
+    asyncio.run(run())
