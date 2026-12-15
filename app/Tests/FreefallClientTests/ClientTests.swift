@@ -25,6 +25,24 @@ import Testing
         #expect(backend("dry-run") == nil)
     }
 
+    @Test func lateLiveStartDoesNotUndoStop() throws {
+        let s = ClientSession(config: SessionConfig())
+        let on = try Envelope.decode(#"{"type":"live.state","id":"e1","ts":1,"data":{"on":true,"provider":"fake:offline"}}"#)
+        let off = try Envelope.decode(#"{"type":"live.state","id":"e2","ts":2,"data":{"on":false}}"#)
+        var states = [Bool]()
+        s.events.liveState = { states.append($0.on) }
+
+        s.userStop()
+        s.handle(on)
+        #expect(s.stopped && s.live == nil && states.isEmpty)
+        s.handle(off)
+        #expect(states == [false])
+
+        s.startLive(provider: "fake:offline")
+        s.handle(on)
+        #expect(!s.stopped && s.live?.on == true && states == [false, true])
+    }
+
     @Test func failedChordReleasesPostedModifier() {
         final class FailingPoster: EventPoster {
             var sent = [OSEvent]()

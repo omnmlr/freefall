@@ -354,6 +354,9 @@ public final class ClientSession {
             if let q = try? env.payload(AXQuery.self) { answerAX(q) }
         case EventType.liveState:
             if let l = try? env.payload(LiveState.self) {
+                // A provider can finish opening after a local Stop, before
+                // the brain handles the NACK. Do not show Live as restarted.
+                guard !l.on || !stopped else { return }
                 live = l.on ? l : nil
                 if !l.on { voice.flush() }
                 overlay?.model.set(state: l.on ? .listening : .idle)

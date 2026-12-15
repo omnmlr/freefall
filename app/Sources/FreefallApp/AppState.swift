@@ -219,6 +219,7 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             self.runObservation = RunObservation(planner: connected.provider)
             self.historyIDPrefix = UUID().uuidString + ":"
+            self.label = .idle
             self.status = .connected
             let queued = self.pendingText
             self.pendingText.removeAll()
@@ -311,6 +312,9 @@ final class AppState: ObservableObject {
 
     func stop() {
         pendingText.removeAll()  // a request still waiting for the brain is dropped too
+        // Stop the local microphone even when Live is still starting and
+        // there may never be a live.state(off) acknowledgement.
+        endLive(notify: false)
         session?.userStop()
     }
 
