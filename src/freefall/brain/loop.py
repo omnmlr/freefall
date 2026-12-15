@@ -218,6 +218,7 @@ class Brain:
         self.clock = clock
         self.telemetry = telemetry
         self.tasks = tasks or TaskStore()
+        self.managed_task_id: int | None = None  # a request the caller closes from the run result
         self.killswitch = killswitch or executor.killswitch
         self.cfg = config or BrainConfig()
         self.print = printer or Printer(clock)
@@ -641,6 +642,9 @@ class Brain:
             ok = self.tasks.activate(cmd.args["id"])
             self.feedback.append(f"task #{cmd.args['id']} {'activated' if ok else 'not found'}")
         elif op == "done":
+            if cmd.args["id"] == self.managed_task_id:
+                self.feedback.append('Use done "summary" to finish the running request, not task done ID.')
+                return
             ok = self.tasks.done(cmd.args["id"])
             self.feedback.append(f"task #{cmd.args['id']} {'done' if ok else 'not found'}")
 

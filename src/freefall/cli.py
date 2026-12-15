@@ -789,13 +789,15 @@ async def _run_async(args, cfg: Config) -> int:
         # The SQLite store survives this process. Start a new request even
         # when the previous invocation left a task active (or had the same title).
         request = tasks.add(task_text, activate=True)
+        brain.managed_task_id = request.id
         out(f"task: {task_text}")
         result = await brain.run(task_text)
     except KeyboardInterrupt:
         killswitch.trigger("Ctrl+C")
         raise
     else:
-        if result.status == "done":
+        # A stop may have arrived while the final verdict was pending.
+        if result.status == "done" and not killswitch.stopped:
             # The planner may have activated or finished another list item.
             entry = tasks.get(request.id)
             if entry is not None and entry.status != "done":
