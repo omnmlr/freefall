@@ -188,10 +188,16 @@ In every mode, **Esc twice** within one second stops everything. Actions that ne
   <img src="assets/freefall-app-confirm-light.png" alt="A confirmation pill over a Directory window: Press Search in 30 seconds, with Cancel and Now buttons, while the paused Freefall companion waits on the Search button." width="600">
 </p>
 
+The menu shows the planner reported by the connected brain. The latest action
+distinguishes a dry run, input sent to the app, and a reported screen change.
+A screen change or a task marked complete does not independently confirm the
+intended result. Use **Stop** in the menu to interrupt the current task or Live
+session.
+
 The companion shows what Freefall is doing at a glance:
 
 <p align="center">
-  <img src="assets/freefall-app-states-dark.png" alt="The Freefall companion in seven states: Idle follows your cursor, Listening shows rings that follow your voice, Thinking shimmers, Working flies and leaves a trail, Paused is amber and still, Error shakes once with a plain message, Done has landed and verified.">
+  <img src="assets/freefall-app-states-dark.png" alt="The Freefall companion in seven states: Idle follows your cursor, Listening shows rings that follow your voice, Thinking shimmers, Working flies and leaves a trail, Paused is amber and still, Error shakes once with a plain message, and Done marks a reported end.">
 </p>
 
 Background mode is tested end to end against `FixtureApp`, a small test app in the package: Freefall typed into its search field and pressed Search, the result label read back "Results for Jev" through Accessibility, and the frontmost app stayed the same.

@@ -17,6 +17,9 @@ struct PopoverView: View {
             }
             askField.padding(.horizontal, 14)
             mode.padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 12)
+            if state.status == .connected {
+                observation.padding(.horizontal, 14)
+            }
             if let t = state.current {
                 Divider().overlay(P.hairline)
                 now(t).padding(14)
@@ -131,6 +134,36 @@ struct PopoverView: View {
         }
     }
 
+    var observation: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let planner = state.runObservation.planner {
+                Text("Session planner: \(planner)").font(T.caption).foregroundStyle(P.ink2)
+                    .lineLimit(1).truncationMode(.middle).help(planner)
+            }
+            if let action = state.runObservation.action {
+                Text(action.caption).font(T.callout).foregroundStyle(P.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if state.live && state.current == nil {
+                stopButton("Stop Live mode")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.bottom, state.runObservation.planner != nil || state.runObservation.action != nil || state.live ? 10 : 0)
+    }
+
+    func stopButton(_ accessibilityLabel: String) -> some View {
+        Button { state.stop() } label: {
+            Label("Stop", systemImage: "stop.fill")
+                .font(T.label).foregroundStyle(P.cutaway)
+                .padding(.horizontal, 8).frame(minHeight: 28)
+                .background(Capsule().fill(P.surface))
+                .overlay(Capsule().stroke(P.hairlineStrong, lineWidth: 0.5))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityLabel)
+    }
+
     func now(_ t: TaskRecord) -> some View {
         TimelineView(.periodic(from: .now, by: 0.25)) { ctx in
             VStack(alignment: .leading, spacing: 8) {
@@ -140,17 +173,7 @@ struct PopoverView: View {
                         Text(t.title).font(T.headline).foregroundStyle(P.ink).lineLimit(1)
                         Spacer()
                         Text(elapsed(t.duration)).font(T.mono.monospacedDigit()).foregroundStyle(P.ink2)
-                        Button { state.stop() } label: {
-                            HStack(spacing: 4) {
-                                RoundedRectangle(cornerRadius: 1.5).fill(P.cutaway).frame(width: 7, height: 7)
-                                Text("Stop").font(T.label).foregroundStyle(P.ink)
-                            }
-                            .padding(.horizontal, 7).frame(height: 22)
-                            .background(Capsule().fill(P.surface))
-                            .overlay(Capsule().stroke(P.hairlineStrong, lineWidth: 0.5))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Stop task")
+                        stopButton(state.live ? "Stop task and Live mode" : "Stop task")
                     }
                     .padding(.bottom, 8)
                     ZStack(alignment: .topLeading) {
@@ -172,8 +195,10 @@ struct PopoverView: View {
 
     func stepRow(_ s: Step, time: Double) -> some View {
         HStack(spacing: 8) {
-            StepGlyph(status: s.status, time: time).background(Circle().fill(P.surfaceSunken))
-            Text(s.text).font(s.status == .active || s.status == .waiting ? T.headline : T.body)
+            StepGlyph(status: s.status == .done ? .todo : s.status, time: time)
+                .background(Circle().fill(P.surfaceSunken))
+            Text(s.via == "dry-run" ? "Simulated: \(s.text)" : s.text)
+                .font(s.status == .active || s.status == .waiting ? T.headline : T.body)
                 .foregroundStyle(s.status == .todo ? P.ink3 : P.ink).lineLimit(1)
             Spacer()
             if s.status == .waiting {
@@ -184,7 +209,7 @@ struct PopoverView: View {
         }
         .frame(height: 24)
         .accessibilityElement(children: .combine)
-        .accessibilityValue("\(s.status.rawValue), \(String(format: "%.1f", s.totalMs / 1000)) seconds")
+        .accessibilityValue("\(s.caption) \(String(format: "%.1f", s.totalMs / 1000)) seconds")
     }
 
     var recent: some View {
@@ -195,13 +220,16 @@ struct PopoverView: View {
             }
             ForEach(state.recent) { t in
                 HStack(spacing: 8) {
-                    StepGlyph(status: t.landed ? .done : .failed)
-                    Text(t.title).font(T.body).foregroundStyle(P.ink).lineLimit(1).truncationMode(.middle)
+                    StepGlyph(status: t.statusGlyph)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(t.title).font(T.body).foregroundStyle(P.ink).lineLimit(1).truncationMode(.middle)
+                        Text(t.statusCaption).font(T.caption).foregroundStyle(P.ink2).lineLimit(2)
+                    }
                     Spacer()
                     Text(formatDuration(t.duration)).font(T.mono.monospacedDigit()).foregroundStyle(P.ink3)
                     Text(ago(t.started)).font(T.caption).foregroundStyle(P.ink3).frame(width: 34, alignment: .trailing)
                 }
-                .frame(height: 26)
+                .frame(minHeight: 32)
                 .accessibilityElement(children: .combine)
             }
         }

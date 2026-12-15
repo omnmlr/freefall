@@ -17,6 +17,15 @@ struct Step: Identifiable, Codable, Equatable {
     var see: Double?, send: Double?, think: Double?, act: Double?, app: Double?, check: Double?
     var waitedMs: Double?  // confirmation wait inside Act
     var totalMs: Double { [see, send, think, act, app, check].compactMap { $0 }.reduce(0, +) }
+    var caption: String {
+        switch status {
+        case .active: return "In progress"
+        case .waiting: return "Waiting for you"
+        case .todo: return "Pending"
+        case .done, .failed:
+            return RunObservation.acknowledgedAction(ok: ok, via: via)?.caption ?? "No input dispatch reported."
+        }
+    }
 }
 
 struct TaskRecord: Identifiable, Codable, Equatable {
@@ -29,7 +38,14 @@ struct TaskRecord: Identifiable, Codable, Equatable {
     var notes: [String] = []
     var steps: [Step] = []
     var duration: Double { (ended ?? Date()).timeIntervalSince(started) }
-    var landed: Bool { state == "done" }
+    var statusCaption: String { RunObservation.taskCaption(state: state, mode: mode) }
+    var statusGlyph: Step.Status {
+        switch state {
+        case "active": return .active
+        case "stopped": return .failed
+        default: return .todo  // a terminal record is not proof of success
+        }
+    }
 }
 
 enum ConnectionStatus: Equatable { case off, connecting, connected, unreachable(String) }
@@ -65,6 +81,7 @@ final class AppState: ObservableObject {
 
     @Published var status: ConnectionStatus = .off
     @Published var label: BuddyState = .idle
+    @Published private(set) var runObservation = RunObservation()
     @Published var tasks: [TaskRecord] = []
     @Published var draft = ""
     @Published var listening = false
@@ -84,6 +101,9 @@ final class AppState: ObservableObject {
     var pendingText: [String] = []
     var forcedMode: InputMode?
     var session: ClientSession?
+    // The brain starts numeric task IDs from 1 on each connection. History
+    // uses local IDs so a fresh task never inherits an earlier task's steps.
+    private var historyIDPrefix: String?
     let mic = MicStreamer()
     var audioSeq: UInt32 = 0
     var confirmStarted: [String: Date] = [:]
@@ -130,7 +150,10 @@ final class AppState: ObservableObject {
         return "\(p.name) needs a key. Paste it in Settings > Models."
     }
 
-    var current: TaskRecord? { tasks.first { $0.state == "active" } }
+    var current: TaskRecord? {
+        guard status == .connected else { return nil }
+        return tasks.first { $0.state == "active" && belongsToCurrentSession($0) }
+    }
     var recent: [TaskRecord] { Array(tasks.filter { $0.state != "active" }.prefix(3)) }
 
     // MARK: - Session
@@ -192,8 +215,10 @@ final class AppState: ObservableObject {
         overlay.setVisibleToCapture(letModelSeeFreefall)
         cfg.speakLive = true
         let s = ClientSession(config: cfg, overlay: overlay)
-        s.events.connected = { [weak self, weak s] _ in
+        s.events.connected = { [weak self, weak s] connected in
             guard let self, let s, self.session === s else { return }
+            self.runObservation = RunObservation(planner: connected.provider)
+            self.historyIDPrefix = UUID().uuidString + ":"
             self.status = .connected
             let queued = self.pendingText
             self.pendingText.removeAll()
@@ -203,6 +228,7 @@ final class AppState: ObservableObject {
         s.events.disconnected = { [weak self, weak s] why in
             // A session we closed on purpose (reconnect, demo) reports late; ignore it.
             guard let self, let s, self.session === s else { return }
+            self.runObservation = RunObservation()
             self.status = .unreachable(why)
             self.failPending(why)
             if self.live { self.endLive(notify: false) }
@@ -213,10 +239,25 @@ final class AppState: ObservableObject {
             if !l.on && self.live { self.endLive(notify: false) }
         }
         s.events.say = { [weak self] text in self?.demoSaid = text }
-        s.events.label = { [weak self] l in self?.label = BuddyState(label: l.label) }
-        s.events.task = { [weak self] t in self?.taskUpdated(t) }
-        s.events.commandDone = { [weak self] c, out in self?.commandDone(c, out) }
-        s.events.clock = { [weak self] c in self?.clock(c) }
+        s.events.label = { [weak self, weak s] l in
+            guard let self, let s, self.session === s, self.status == .connected else { return }
+            self.label = BuddyState(label: l.label)
+        }
+        s.events.task = { [weak self, weak s] t in
+            guard let self, let s, self.session === s, self.status == .connected else { return }
+            self.runObservation.taskUpdated(t)
+            self.taskUpdated(t)
+        }
+        s.events.commandDone = { [weak self, weak s] c, out in
+            guard let self, let s, self.session === s, self.status == .connected else { return }
+            self.runObservation.commandDone(c, ok: out.ok, via: out.via)
+            self.commandDone(c, out)
+        }
+        s.events.clock = { [weak self, weak s] c in
+            guard let self, let s, self.session === s, self.status == .connected else { return }
+            self.runObservation.clockReported(c)
+            self.clock(c)
+        }
         s.events.log = { NSLog("Freefall: %@", $0) }
         status = .connecting
         session = s
@@ -261,7 +302,7 @@ final class AppState: ObservableObject {
         guard demo == .running else { return }
         if demoTaskID == nil { demoTaskID = t.task_id }
         guard t.task_id == demoTaskID, t.state == "done" || t.state == "stopped" else { return }
-        let planned = tasks.first { $0.id == t.task_id }?.steps.count ?? 0
+        let planned = tasks.first { $0.id == localTaskID(t.task_id) }?.steps.count ?? 0
         demo = t.state == "done" ? .done(planned: planned, said: demoSaid)
             : .failed(t.notes?.last ?? "The dry run stopped before it finished.")
         forcedMode = nil
@@ -337,28 +378,38 @@ final class AppState: ObservableObject {
 
     // MARK: - Task bookkeeping
 
+    private func localTaskID(_ wireID: String) -> String { (historyIDPrefix ?? "") + wireID }
+
+    private func belongsToCurrentSession(_ task: TaskRecord) -> Bool {
+        // The screenshot harness seeds a connected UI without a wire session.
+        guard let historyIDPrefix else { return session == nil }
+        return task.id.hasPrefix(historyIDPrefix)
+    }
+
     func taskUpdated(_ t: TaskUpdated) {
-        if let i = tasks.firstIndex(where: { $0.id == t.task_id }) {
+        let id = localTaskID(t.task_id)
+        if let i = tasks.firstIndex(where: { $0.id == id }) {
             tasks[i].state = t.state
             tasks[i].title = t.title
             if let n = t.notes { tasks[i].notes = n }
             if t.state == "done" || t.state == "stopped" { tasks[i].ended = tasks[i].ended ?? Date() }
         } else {
-            tasks.insert(TaskRecord(id: t.task_id, title: t.title, state: t.state, started: Date(), mode: effectiveMode.rawValue, notes: t.notes ?? []), at: 0)
+            let actualMode = session?.config.mode ?? effectiveMode
+            tasks.insert(TaskRecord(id: id, title: t.title, state: t.state, started: Date(), mode: actualMode.rawValue, notes: t.notes ?? []), at: 0)
         }
         HistoryStore.save(tasks)
         demoProgress(t)
     }
 
     func commandDone(_ c: WireCommand, _ out: ExecOutcome) {
-        guard let i = tasks.firstIndex(where: { $0.state == "active" }) else { return }
+        guard let id = current?.id, let i = tasks.firstIndex(where: { $0.id == id }) else { return }
         var s = Step(id: c.cmd_id, line: c.line, text: Step.words(for: c.line), status: out.ok ? .done : .failed, ok: out.ok, via: out.via)
         if let w = confirmStarted.removeValue(forKey: c.cmd_id) { s.waitedMs = Date().timeIntervalSince(w) * 1000 }
         if let j = tasks[i].steps.firstIndex(where: { $0.id == c.cmd_id }) { tasks[i].steps[j] = s } else { tasks[i].steps.append(s) }
     }
 
     func clock(_ c: ClockReport) {
-        for i in tasks.indices {
+        for i in tasks.indices where belongsToCurrentSession(tasks[i]) {
             if let j = tasks[i].steps.firstIndex(where: { $0.id == c.cmd_id }) {
                 tasks[i].steps[j].see = c.obs
                 tasks[i].steps[j].send = c.net
