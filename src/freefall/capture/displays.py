@@ -1,5 +1,11 @@
-"""Display enumeration and cursor position via Quartz (macOS only)."""
+"""Display enumeration and cursor position.
+
+macOS: Quartz. Linux X11: mss monitors + xdotool cursor (Wayland needs
+a portal backend and will typically enumerate nothing here).
+"""
 from __future__ import annotations
+
+import sys
 
 from ..types import DisplayGeometry
 
@@ -10,7 +16,52 @@ def _quartz():
     return Quartz
 
 
+def _list_displays_linux() -> list[DisplayGeometry]:
+    try:
+        import mss
+
+        with mss.mss() as sct:
+            mons = sct.monitors[1:]
+    except Exception:
+        return []
+    return [
+        DisplayGeometry(
+            display_id=i + 1,
+            x=float(m["left"]),
+            y=float(m["top"]),
+            width_pt=float(m["width"]),
+            height_pt=float(m["height"]),
+            scale=1.0,
+            is_main=(i == 0),
+        )
+        for i, m in enumerate(mons)
+    ]
+
+
+def _cursor_linux() -> tuple[float, float]:
+    import shutil
+    import subprocess
+
+    if not shutil.which("xdotool"):
+        return (0.0, 0.0)
+    try:
+        proc = subprocess.run(
+            ["xdotool", "getmouselocation", "--shell"],
+            capture_output=True, text=True, timeout=5,
+        )
+        vals = {}
+        for line in proc.stdout.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                vals[k.strip()] = v.strip()
+        return float(vals.get("X", 0)), float(vals.get("Y", 0))
+    except Exception:
+        return (0.0, 0.0)
+
+
 def list_displays() -> list[DisplayGeometry]:
+    if sys.platform.startswith("linux"):
+        return _list_displays_linux()
     Q = _quartz()
     err, ids, count = Q.CGGetActiveDisplayList(16, None, None)
     if err:
@@ -39,6 +90,8 @@ def list_displays() -> list[DisplayGeometry]:
 
 
 def cursor_position() -> tuple[float, float]:
+    if sys.platform.startswith("linux"):
+        return _cursor_linux()
     Q = _quartz()
     p = Q.CGEventGetLocation(Q.CGEventCreate(None))
     return float(p.x), float(p.y)

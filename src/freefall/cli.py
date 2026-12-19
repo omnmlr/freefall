@@ -70,6 +70,28 @@ def _vendor_has_key(cfg: Config, spec: str) -> bool:
 # ---------------------------------------------------------------------- doctor
 def _perm_checks() -> list[tuple[str, str, str]]:
     rows = []
+    if sys.platform.startswith("linux"):
+        import os
+        import shutil
+
+        rows.append((
+            "X11 display",
+            "ok" if os.environ.get("DISPLAY") else "MISSING",
+            "capture + injection (Wayland needs a portal backend)",
+        ))
+        rows.append((
+            "xdotool",
+            "ok" if shutil.which("xdotool") else "MISSING",
+            "--live injection",
+        ))
+        try:
+            import mss
+
+            n = len(mss.mss().monitors) - 1
+            rows.append(("mss capture", "ok" if n else "MISSING", f"{n} display(s)"))
+        except Exception as exc:
+            rows.append(("mss capture", f"ERROR {exc}", ""))
+        return rows
     try:
         import Quartz as Q
 
@@ -327,7 +349,14 @@ async def _run_async(args, cfg: Config) -> int:
     capturer.start()
 
     killswitch = KillSwitch()
-    exec_backend = QuartzBackend() if live else DryRunBackend()
+    if not live:
+        exec_backend = DryRunBackend()
+    elif sys.platform == "darwin":
+        exec_backend = QuartzBackend()
+    else:
+        from .act.x11 import X11Backend
+
+        exec_backend = X11Backend()
     executor = Executor(exec_backend, clock, killswitch, live=live)
     gate = SafetyGate(decider, threshold=cfg.risk_threshold, timeout_s=cfg.risk_timeout_s, mode=cfg.risk_check,
                       confirm=terminal_confirm, live=live)
@@ -346,9 +375,12 @@ async def _run_async(args, cfg: Config) -> int:
 
     monitor = None
     if not args.no_tap:
-        from .act.interrupt import UserInputMonitor
+        if sys.platform == "darwin":
+            from .act.interrupt import UserInputMonitor as _MonitorCls
+        else:
+            from .act.x11 import X11UserInputMonitor as _MonitorCls
 
-        monitor = UserInputMonitor(
+        monitor = _MonitorCls(
             killswitch,
             on_user_input=(lambda kind: brain.interrupt(f"user {kind}")) if live else None,
             on_kill=lambda: out("KILL SWITCH: Esc x2, stopping"),
