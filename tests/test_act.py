@@ -144,6 +144,42 @@ def test_executor_dry_run_records_and_honours_killswitch():
     asyncio.run(go())
 
 
+def test_x11_click_posts_one_press_release_pair():
+    from freefall.act.events import OSEvent
+    from freefall.act.x11 import X11Backend
+
+    class FakeXtst:
+        def __init__(self):
+            self.buttons = []
+
+        def XTestFakeMotionEvent(self, *args):
+            pass
+
+        def XTestFakeButtonEvent(self, _display, button, pressed, _delay):
+            self.buttons.append((button, pressed))
+
+    class FakeX11:
+        def XSync(self, *args):
+            pass
+
+    backend = X11Backend.__new__(X11Backend)
+    backend._xtst = FakeXtst()
+    backend._x11 = FakeX11()
+    backend._disp = None
+    backend.buttons_down = set()
+    backend._pending_down = None
+    backend._keycode_cache = {}
+    backend.post(OSEvent("mouse_down", 10.0, 20.0))
+    backend.post(OSEvent("mouse_up", 10.0, 20.0))
+    assert backend._xtst.buttons == [(1, 1), (1, 0)]
+    # A drag flushes the buffered press once, then releases it once.
+    backend._xtst.buttons.clear()
+    backend.post(OSEvent("mouse_down", 10.0, 20.0))
+    backend.post(OSEvent("mouse_drag", 40.0, 50.0, button="left"))
+    backend.post(OSEvent("mouse_up", 40.0, 50.0, button="left"))
+    assert backend._xtst.buttons == [(1, 1), (1, 0)]
+
+
 def test_input_monitor_logic():
     ks = KillSwitch()
     seen = []
