@@ -20,8 +20,11 @@ class OpenRouterProvider(OpenAICompatibleProvider):
 
     def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
         p = super().payload(messages, images, max_tokens)
-        # Keep latency low: no reasoning tokens unless the model requires them.
-        p["reasoning"] = {"enabled": False}
+        # Keep latency low: no reasoning tokens unless the model requires
+        # them (meta/muse-ember-* endpoints reject requests with reasoning
+        # disabled, so omit the flag for those).
+        if "muse-ember" not in self.model:
+            p["reasoning"] = {"enabled": False}
         p["usage"] = {"include": True}
         return p
 
