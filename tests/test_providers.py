@@ -99,6 +99,14 @@ def test_openrouter_and_compatible(mock, monkeypatch):
     assert "authorization" not in seen[1].headers
 
 
+def test_openrouter_omits_reasoning_flag_when_model_rejects_it(mock, monkeypatch):
+    seen = mock(lambda r: sse([{"choices": [{"delta": {"content": "ok\n"}}]}]))
+    cfg = cfg_with(monkeypatch, OPENROUTER_API_KEY="o")
+    p = get_provider("openrouter:meta/muse-ember-1.1:free", cfg)
+    assert "".join(collect(p)) == "ok\n"
+    assert "reasoning" not in json.loads(seen[0].content)
+
+
 def test_http_error_is_sanitized(mock, monkeypatch):
     mock(lambda r: httpx.Response(404, json={"error": {"message": "model gone", "code": 404}, "user_id": "user_secret"}))
     p = get_provider("openrouter:x/y", cfg_with(monkeypatch, OPENROUTER_API_KEY="o"))
